@@ -12,6 +12,7 @@ import urllib.parse
 from datetime import datetime
 
 from .config_loader import NSFC_HOST, MAX_RESULTS_THRESHOLD
+from .notify import push
 
 # ── Vue state extraction ──────────────────────────────────────────────────────
 
@@ -314,24 +315,127 @@ def load_seen_ids(*filepaths):
     return seen
 
 
+# ── Sort order utilities ──────────────────────────────────────────────────────
+
+def discover_vue_props(client):
+    """Dump all Vue component property keys (for diagnosing sort mechanism)."""
+    result = client.evaluate_js("""
+    (() => {
+        for (const div of document.querySelectorAll('div')) {
+            const vm = div.__vueParentComponent?.proxy
+                    || div.__vueParentComponent?.instance?.proxy
+                    || div.__vue__
+                    || null;
+            if (vm && vm.$options && vm.$options.name === 'finalSearchList') {
+                const keys = Object.keys(vm).filter(k =>
+                    !k.startsWith('_') && !k.startsWith('$') && typeof vm[k] !== 'function'
+                );
+                const sample = {};
+                for (const k of keys.slice(0, 80)) {
+                    const v = vm[k];
+                    sample[k] = typeof v === 'object'
+                        ? (Array.isArray(v) ? `Array(${v.length})` : 'Object')
+                        : String(v).slice(0, 120);
+                }
+                return JSON.stringify({name: vm.$options.name, keys, sample});
+            }
+        }
+        return '{}';
+    })()
+    """)
+    return json.loads(result.get("result", {}).get("value", "{}"))
+
+
+def get_sort_options(client):
+    """Discover sort options from vm.infoSort. Returns list of {label, value} dicts."""
+    result = client.evaluate_js("""
+    (() => {
+        for (const div of document.querySelectorAll('div')) {
+            const vm = div.__vueParentComponent?.proxy
+                    || div.__vueParentComponent?.instance?.proxy
+                    || div.__vue__
+                    || null;
+            if (vm && vm.$options && vm.$options.name === 'finalSearchList') {
+                if (vm.infoSort && vm.infoSort.length > 0) {
+                    return JSON.stringify(vm.infoSort);
+                }
+            }
+        }
+        return '[]';
+    })()
+    """)
+    info_sort = json.loads(result.get("result", {}).get("value", "[]"))
+    if isinstance(info_sort, list) and len(info_sort) > 0:
+        return info_sort
+
+    return [
+        {'label': '结题年度', 'value': 'enddate'},
+        {'label': '批准年度', 'value': 'approveYear'},
+        {'label': '支持经费', 'value': 'budget'},
+    ]
+
+
+# Label-to-field mapping discovered from vm.infoSort
+_SORT_FIELD_MAP = {
+    '结题年度': 'enddate',
+    '批准年度': 'approveYear',
+    '支持经费': 'budget',
+}
+
+
+def set_sort_order(client, sort_field, ascending=True):
+    """Apply sort via Vue component property mutation.
+
+    sort_field: 'enddate' | 'approveYear' | 'budget'
+    ascending: True for ascending, False for descending
+    """
+    js = f"""
+    (() => {{
+        for (const div of document.querySelectorAll('div')) {{
+            const vm = div.__vueParentComponent?.proxy
+                    || div.__vueParentComponent?.instance?.proxy
+                    || div.__vue__
+                    || null;
+            if (vm && vm.$options && vm.$options.name === 'finalSearchList') {{
+                vm.order = '{sort_field}';
+                vm.sorting = {str(ascending).lower()};
+                vm.pageNum = 0;
+                vm.currentPage = 1;
+                vm.getResultsDataList(true);
+                return 'ok';
+            }}
+        }}
+        return 'no-vue';
+    }})()
+    """
+    result = client.evaluate_js(js).get("result", {}).get("value", "")
+    if result == 'ok':
+        time.sleep(2)
+        return True
+    print(f"    [WARN] Failed to set sort: {sort_field} asc={ascending}")
+    return False
+
+
 # ── SearchRunner ──────────────────────────────────────────────────────────────
 
 class SearchRunner:
     """Unified multi-dimensional search engine.
 
     Handles the NSFC site's top-100 result limitation by recursively splitting
-    search scope using sidebar filters.
+    search scope using sidebar filters. Optionally rotates through sort orders
+    as the outermost loop to capture different result slices.
 
     Usage:
-        runner = SearchRunner(client, seen_ids)
+        runner = SearchRunner(client, seen_ids, sort_orders=['结题年度', '批准年度'])
         projects = runner.run(keyword, [year_opts, category_opts, discipline_opts])
     """
 
-    def __init__(self, client, seen_ids, max_pages=10, skip_values=None):
+    def __init__(self, client, seen_ids, max_pages=10, skip_values=None, sort_orders=None):
         self.client = client
         self.seen_ids = seen_ids
         self.max_pages = max_pages
         self.skip_values = skip_values or {"近五年"}
+        self.sort_orders = sort_orders or []
 
     # ── Navigation ──────────────────────────────────────────────────────────
 
@@ -344,13 +448,29 @@ class SearchRunner:
             if get_vue_data(self.client).get("dataCount", 0) > 0:
                 break
             time.sleep(1)
+        # Wait for sidebar radioList to populate (loads after data)
+        for _ in range(10):
+            opts = get_sidebar_options(self.client).get("0", {}).get("options")
+            if opts and len(opts) > 0:
+                break
+            time.sleep(0.5)
 
     # ── Single search ────────────────────────────────────────────────────────
 
-    def fresh_search(self, keyword, filters, filter_info, full_count=None, retry=True):
-        """Navigate + apply filters + paginate + collect new projects."""
+    def fresh_search(self, keyword, filters, filter_info, full_count=None, retry=True,
+                      sort_field=None, ascending=True):
+        """Navigate + apply sort + apply filters + paginate + collect new projects."""
         collected = []
         self.navigate_and_wait(keyword)
+
+        # Apply sort after navigation, before reading data
+        if sort_field:
+            time.sleep(1)
+            ok = set_sort_order(self.client, sort_field, ascending)
+            if not ok:
+                print(f"    [WARN] Sort failed: {sort_field} asc={ascending}")
+            time.sleep(2)
+
         s = get_vue_data(self.client)
 
         for click_text in filters:
@@ -365,7 +485,8 @@ class SearchRunner:
 
         if retry and full_count and len(filters) > 0 and total >= full_count:
             print(f"        Retry: {filter_info}")
-            return self.fresh_search(keyword, filters, filter_info, full_count, retry=False)
+            return self.fresh_search(keyword, filters, filter_info, full_count, retry=False,
+                                     sort_field=sort_field, ascending=ascending)
 
         calc_pages = (total + 9) // 10
         pgs = min(calc_pages, self.max_pages)
@@ -404,26 +525,49 @@ class SearchRunner:
     # ── Recursive split ─────────────────────────────────────────────────────
 
     def run(self, keyword, dim_groups):
-        """Full search: keyword alone, then recursive split by dim_groups.
+        """Full search: sort rotation (outer loop) → keyword → filter splitting.
+
+        Each sort field is tried with both ascending and descending to capture
+        different top-100 result slices.
 
         dim_groups: list of option lists, one per split level.
           [year_opts]                    → keyword → year
           [year_opts, category_opts]     → keyword → year → category
           [inst_opts, year_opts, kw_opts] → keyword → institution → year → sub-keyword
         """
-        projects, total = self.fresh_search(keyword, [], f"{keyword}")
-        print(f"  {keyword}: {total} results, collected {len(projects)}")
-        all_new = list(projects)
+        all_new = []
+        sort_orders = self.sort_orders if self.sort_orders else []
 
-        if total == 0 or total >= 900:
-            return all_new
+        for field_label in sort_orders:
+            sort_field = _SORT_FIELD_MAP.get(field_label)
+            if not sort_field:
+                print(f"  [WARN] Unknown sort field '{field_label}', skipping")
+                continue
+            for ascending in (True, False):
+                direction = "↑" if ascending else "↓"
+                sort_tag = f"{field_label}{direction}"
+                print(f"  [Sort: {sort_tag}] {keyword}")
 
-        if total > MAX_RESULTS_THRESHOLD and dim_groups:
-            all_new.extend(self._split(keyword, [], dim_groups, total, ""))
+                projects, total = self.fresh_search(
+                    keyword, [], f"{keyword} (sort={sort_tag})",
+                    sort_field=sort_field, ascending=ascending
+                )
+                print(f"    {keyword} (sort={sort_tag}): {total} results, collected {len(projects)}")
+                all_new.extend(projects)
 
+                if total == 0:
+                    continue
+
+                if total > MAX_RESULTS_THRESHOLD and dim_groups:
+                    all_new.extend(self._split(keyword, [], dim_groups, total, "",
+                                               sort_field, ascending))
+
+        if all_new:
+            push("搜索完成", f"关键词「{keyword}」找到 {len(all_new)} 个新项目")
         return all_new
 
-    def _split(self, keyword, parent_filters, dim_groups, full_count, prefix):
+    def _split(self, keyword, parent_filters, dim_groups, full_count, prefix,
+               sort_field=None, ascending=True):
         """Recursively split by dimensions, collecting results at each leaf."""
         if not dim_groups:
             return []
@@ -437,14 +581,16 @@ class SearchRunner:
             label = opt.get("label", opt.get("value", ""))
             filters = parent_filters + [label]
             new_prefix = f"{prefix}/{label}" if prefix else label
-            proj, cnt = self.fresh_search(keyword, filters, f"{keyword}/{new_prefix}", full_count)
+            proj, cnt = self.fresh_search(keyword, filters, f"{keyword}/{new_prefix}",
+                                          full_count, sort_field=sort_field, ascending=ascending)
             if proj:
                 print(f"    {new_prefix}: {cnt} results, collected {len(proj)}")
             all_new.extend(proj)
             time.sleep(0.3)
 
             if 0 < cnt < full_count and cnt > MAX_RESULTS_THRESHOLD and len(dim_groups) > 1:
-                deeper = self._split(keyword, filters, dim_groups[1:], full_count, new_prefix)
+                deeper = self._split(keyword, filters, dim_groups[1:], full_count,
+                                     new_prefix, sort_field, ascending)
                 all_new.extend(deeper)
 
         return all_new

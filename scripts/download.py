@@ -29,6 +29,7 @@ from lib.browser_launcher import wait_for_cdp, launch_chrome, terminate_chrome
 from lib.downloader_lib import (
     load_task_list, save_task_list, enrich_task, TASK_FILE,
 )
+from lib.notify import push
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
 
@@ -281,6 +282,7 @@ def main():
         sys.exit(1)
     if free_mb < 500:
         print(f"WARNING: Only {free_mb}MB free on disk. Downloads may fail.")
+        push("磁盘空间不足", f"仅剩 {free_mb}MB，下载可能失败")
     print(f"Disk free: {free_mb}MB")
 
     # Print pending task list (first 20)
@@ -328,6 +330,7 @@ def main():
                         t["updated_at"] = datetime.now().isoformat()
                     save_task_list(tasks, task_file)
                     terminate_chrome()
+                    push("Token 刷新失败", f"Chrome CDP 不可达，{len(pending) - i} 个任务已标记为 connection_lost")
                     sys.exit(1)
             status, error = download_project(session, task["id"], task["name"])
             task["status"] = status
@@ -347,6 +350,7 @@ def main():
     print(f"\n{'='*60}")
     print(f"Complete! Success: {success}  Failed: {failed}  No-report: {no_report}  Total: {len(tasks)}")
     print(f"Directory: {DOWNLOAD_DIR}")
+    push("下载完成", f"成功 {success} / 失败 {failed} / 无报告 {no_report}，共 {len(tasks)} 条")
 
 
 if __name__ == "__main__":
