@@ -538,29 +538,37 @@ class SearchRunner:
         all_new = []
         sort_orders = self.sort_orders if self.sort_orders else []
 
-        for field_label in sort_orders:
-            sort_field = _SORT_FIELD_MAP.get(field_label)
-            if not sort_field:
-                print(f"  [WARN] Unknown sort field '{field_label}', skipping")
-                continue
-            for ascending in (True, False):
-                direction = "↑" if ascending else "↓"
-                sort_tag = f"{field_label}{direction}"
-                print(f"  [Sort: {sort_tag}] {keyword}")
-
-                projects, total = self.fresh_search(
-                    keyword, [], f"{keyword} (sort={sort_tag})",
-                    sort_field=sort_field, ascending=ascending
-                )
-                print(f"    {keyword} (sort={sort_tag}): {total} results, collected {len(projects)}")
-                all_new.extend(projects)
-
-                if total == 0:
+        if not sort_orders:
+            # No sort rotation configured — single basic search
+            projects, total = self.fresh_search(keyword, [], f"{keyword}")
+            print(f"    {keyword}: {total} results, collected {len(projects)}")
+            all_new.extend(projects)
+            if total > MAX_RESULTS_THRESHOLD and dim_groups:
+                all_new.extend(self._split(keyword, [], dim_groups, total, ""))
+        else:
+            for field_label in sort_orders:
+                sort_field = _SORT_FIELD_MAP.get(field_label)
+                if not sort_field:
+                    print(f"  [WARN] Unknown sort field '{field_label}', skipping")
                     continue
+                for ascending in (True, False):
+                    direction = "↑" if ascending else "↓"
+                    sort_tag = f"{field_label}{direction}"
+                    print(f"  [Sort: {sort_tag}] {keyword}")
 
-                if total > MAX_RESULTS_THRESHOLD and dim_groups:
-                    all_new.extend(self._split(keyword, [], dim_groups, total, "",
-                                               sort_field, ascending))
+                    projects, total = self.fresh_search(
+                        keyword, [], f"{keyword} (sort={sort_tag})",
+                        sort_field=sort_field, ascending=ascending
+                    )
+                    print(f"    {keyword} (sort={sort_tag}): {total} results, collected {len(projects)}")
+                    all_new.extend(projects)
+
+                    if total == 0:
+                        continue
+
+                    if total > MAX_RESULTS_THRESHOLD and dim_groups:
+                        all_new.extend(self._split(keyword, [], dim_groups, total, "",
+                                                   sort_field, ascending))
 
         if all_new:
             push("搜索完成", f"关键词「{keyword}」找到 {len(all_new)} 个新项目")
